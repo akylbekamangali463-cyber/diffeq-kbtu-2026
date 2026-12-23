@@ -98,7 +98,7 @@
 
     /* Keyframe Animations */
     @keyframes fadeSlideUp {
-      from { opacity: 0; transform: translateY(14px); }
+      from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: translateY(0); }
     }
     @keyframes stepReveal {
@@ -127,11 +127,11 @@
     }
 
     .anim-enter {
-      animation: fadeSlideUp 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation: fadeSlideUp 0.15s cubic-bezier(0.22, 1, 0.36, 1) both;
     }
     .stagger-card {
-      animation: fadeSlideUp 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
-      animation-delay: calc(var(--i, 0) * 45ms);
+      animation: fadeSlideUp 0.15s cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: calc(min(var(--i, 0), 4) * 16ms);
     }
     .step-anim {
       animation: stepReveal 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -851,12 +851,44 @@
     }
 
     // =========================================================================
-    // 2. BATCH CANCELLATION TOKEN (ZERO CANVAS / ZERO BACKGROUND RAF LOOPS)
+    // 2. INSTANT THEORY CACHE, LAZY SCROLL OBSERVER & IDLE WARMUP
     // =========================================================================
     let theoryRenderToken = 0;
+    let theoryIO = null;
+    let theoryNextTimer = null;
+    let idleWarmToken = 0;
+    const THEORY_CARD_CACHE = new Map();
 
     function stopViewAnimations() {
       theoryRenderToken++;
+      if (theoryNextTimer) { clearTimeout(theoryNextTimer); theoryNextTimer = null; }
+      if (theoryIO) { theoryIO.disconnect(); theoryIO = null; }
+    }
+
+    function scheduleIdleWarmup() {
+      idleWarmToken++;
+      const myWarm = idleWarmToken;
+      const lang = state.lang;
+      let idx = 0;
+      const runIdle = window.requestIdleCallback
+        ? (fn) => window.requestIdleCallback(fn, { timeout: 600 })
+        : (fn) => setTimeout(fn, 28);
+
+      function step() {
+        if (myWarm !== idleWarmToken || state.lang !== lang) return;
+        if (idx < THEORY_CARDS.length) {
+          getTheoryCardParts(locTheory(THEORY_CARDS[idx]), lang);
+          idx++;
+          runIdle(step);
+        } else if (idx < THEORY_CARDS.length + LAPLACE_37.length) {
+          const r = LAPLACE_37[idx - THEORY_CARDS.length];
+          renderTex(r.f, false);
+          renderTex(r.F, false);
+          idx++;
+          runIdle(step);
+        }
+      }
+      setTimeout(() => runIdle(step), 120);
     }
 
     // =========================================================================
@@ -5386,6 +5418,7 @@
       syncStaticChrome();
       renderView(true);
       toast(t("t_lang_switched"));
+      scheduleIdleWarmup();
     }
 
     function mistakeIds() {
@@ -5417,8 +5450,8 @@
       route = next;
       confirmReset = null;
       document.querySelectorAll(".nav-tab").forEach(el => el.classList.toggle("active", el.dataset.route === route));
-      renderView(false);
       window.scrollTo({ top: 0, behavior: "auto" });
+      renderView(false);
     }
 
     function renderView(inPlace = false) {
@@ -5781,6 +5814,23 @@
       searchDebounceTimer = setTimeout(renderLaplaceBody, 90);
     }
 
+    function setTheoryTab(k) {
+      if (theoryTab === k) return;
+      theoryTab = k;
+      document.querySelectorAll("[data-th-tab]").forEach(b => b.classList.toggle("active", b.dataset.thTab === k));
+      const inp = document.getElementById("theory-search-input");
+      if (inp) {
+        inp.value = k === "laplace" ? laplaceQuery : theoryQuery;
+        inp.placeholder = k === "laplace" ? t("th_search_lap") : t("th_search_meth");
+      }
+      if (k === "laplace") renderLaplaceBody();
+      else renderTheoryBody();
+    }
+    function onTheoryInput(val) {
+      if (theoryTab === "laplace") onLaplaceSearch(val);
+      else onTheorySearch(val);
+    }
+
     function renderTheory(el) {
       el.innerHTML = `
         <section class="page-wrap space-y-6 anim-enter">
@@ -5792,12 +5842,10 @@
           <div class="flex-row-wrap justify-between">
             <div class="flex-row-wrap">
               ${[["all",t("th_tab_all")],["midterm",t("th_tab_mid")],["endterm",t("th_tab_end")],["laplace",t("th_tab_lap")]].map(([k,l]) => `
-                <button class="chip ${theoryTab === k ? 'active' : ''}" onclick="theoryTab='${k}'; renderView();">${l}</button>
+                <button data-th-tab="${k}" class="chip ${theoryTab === k ? 'active' : ''}" onclick="setTheoryTab('${k}')">${l}</button>
               `).join("")}
             </div>
-            ${theoryTab === "laplace"
-              ? `<input type="text" value="${laplaceQuery}" placeholder="${t("th_search_lap")}" oninput="onLaplaceSearch(this.value)" class="field w-52" />`
-              : `<input type="text" value="${theoryQuery}" placeholder="${t("th_search_meth")}" oninput="onTheorySearch(this.value)" class="field w-52" />`}
+            <input id="theory-search-input" type="text" value="${theoryTab === 'laplace' ? laplaceQuery : theoryQuery}" placeholder="${theoryTab === 'laplace' ? t('th_search_lap') : t('th_search_meth')}" oninput="onTheoryInput(this.value)" class="field w-52" />
           </div>
 
           <div id="theory-body"></div>
@@ -5831,7 +5879,7 @@
         ` : ""}`;
     }
 
-    // Surgical update: toggles ONLY the clicked example box instead of re-rendering all 13 cards!
+    // Surgical update: toggles ONLY the clicked example box instead of re-rendering all cards!
     function toggleTheoryExample(id) {
       openExamples[id] = !openExamples[id];
       const wrap = document.getElementById("ex-wrap-" + id);
@@ -5843,8 +5891,11 @@
       }
     }
 
-    function buildTheoryCardHTML(c) {
-      return `
+    function getTheoryCardParts(c, lang) {
+      const key = lang + ":" + c.id;
+      const cached = THEORY_CARD_CACHE.get(key);
+      if (cached) return cached;
+      const top = `
         <div class="card theory-card p-5 sm:p-6 space-y-5">
           <div class="flex-row-wrap justify-between">
             <div class="flex-row-wrap">
@@ -5876,17 +5927,25 @@
                   <span>${renderMath(step)}</span>
                 </li>`).join("")}
             </ol>
-          </div>
-
-          ${c.example ? `<div id="ex-wrap-${c.id}" class="sub-box overflow-hidden">${buildExampleHTML(c)}</div>` : ""}
-
+          </div>`;
+      const bottom = `
           <div class="sub-box px-4 py-3 text-xs text-[var(--ink-sec)] leading-relaxed border-l-2 border-l-[var(--accent)]">
             <strong class="text-[var(--accent)]">${t("th_trap")}</strong> ${renderMath(c.trap)}
           </div>
         </div>`;
+      const parts = { top, bottom };
+      THEORY_CARD_CACHE.set(key, parts);
+      return parts;
     }
 
-    // Chunked frame-paced rendering: first 3 cards immediately (<10ms), remaining 2/frame (zero main-thread freeze!)
+    function buildTheoryCardHTML(c) {
+      const parts = getTheoryCardParts(c, state.lang);
+      const exHtml = c.example ? `<div id="ex-wrap-${c.id}" class="sub-box overflow-hidden">${buildExampleHTML(c)}</div>` : "";
+      return parts.top + exHtml + parts.bottom;
+    }
+
+    // Instant first paint (<3ms): renders 1st visible card immediately, 2nd right after paint,
+    // and lazily appends remaining cards well ahead of scroll (rootMargin 900px) via IntersectionObserver!
     function renderTheoryBody() {
       stopViewAnimations();
       const myToken = theoryRenderToken;
@@ -5903,28 +5962,55 @@
         return;
       }
 
-      const firstBatch = cards.slice(0, 3);
-      box.innerHTML = `<div id="theory-cards-list" class="space-y-6">${firstBatch.map(buildTheoryCardHTML).join("")}</div>`;
+      box.innerHTML = `<div id="theory-cards-list" class="space-y-6">${buildTheoryCardHTML(cards[0])}</div><div id="theory-sentinel" style="height:1px"></div>`;
+      let cursor = 1;
 
-      let cursor = 3;
-      function appendNextBatch() {
+      function appendCards(count) {
         if (myToken !== theoryRenderToken) return;
         const listEl = document.getElementById("theory-cards-list");
-        if (!listEl || cursor >= cards.length) return;
-        const slice = cards.slice(cursor, cursor + 2);
+        if (!listEl || cursor >= cards.length) {
+          if (theoryIO) { theoryIO.disconnect(); theoryIO = null; }
+          return;
+        }
+        const slice = cards.slice(cursor, cursor + count);
         cursor += slice.length;
         listEl.insertAdjacentHTML("beforeend", slice.map(buildTheoryCardHTML).join(""));
-        if (cursor < cards.length) requestAnimationFrame(appendNextBatch);
+        if (cursor >= cards.length && theoryIO) {
+          theoryIO.disconnect();
+          theoryIO = null;
+        }
       }
-      if (cursor < cards.length) requestAnimationFrame(appendNextBatch);
+
+      if (cursor < cards.length) {
+        // Preload card #2 cleanly right after first frame paint
+        theoryNextTimer = setTimeout(() => {
+          theoryNextTimer = null;
+          appendCards(1);
+          if (myToken !== theoryRenderToken || cursor >= cards.length) return;
+          const sentinel = document.getElementById("theory-sentinel");
+          if (sentinel && typeof IntersectionObserver !== "undefined") {
+            theoryIO = new IntersectionObserver((entries) => {
+              if (entries.some(e => e.isIntersecting)) appendCards(2);
+            }, { rootMargin: "900px 0px" });
+            theoryIO.observe(sentinel);
+          } else {
+            const pump = () => {
+              if (myToken !== theoryRenderToken || cursor >= cards.length) return;
+              appendCards(2);
+              if (cursor < cards.length) requestAnimationFrame(pump);
+            };
+            requestAnimationFrame(pump);
+          }
+        }, 24);
+      }
     }
 
     function openPracticeFromTheory(pracId) {
       startPractice(pracId);
       route = "practice";
       document.querySelectorAll(".nav-tab").forEach(el => el.classList.toggle("active", el.dataset.route === "practice"));
-      renderView();
       window.scrollTo({ top: 0, behavior: "auto" });
+      renderView();
     }
 
     function buildLaplaceRowHTML(r) {
@@ -5947,10 +6033,12 @@
 
     function renderLaplaceBody() {
       stopViewAnimations();
+      const myToken = theoryRenderToken;
       const box = document.getElementById("theory-body");
       if (!box) return;
       const q = laplaceQuery.trim().toLowerCase();
       const rows = LAPLACE_37.filter(r => !q || `${r.id} ${r.f} ${r.F}`.toLowerCase().includes(q));
+      const firstRows = rows.slice(0, 12);
       box.innerHTML = `
         <div class="card p-5 sm:p-6 space-y-4">
           <div class="flex-row-wrap justify-between">
@@ -5967,13 +6055,20 @@
                   ${laplaceHide ? `<th class="py-2.5 w-24 text-right">${t("lap_check")}</th>` : ""}
                 </tr>
               </thead>
-              <tbody>
-                ${rows.map(buildLaplaceRowHTML).join("")}
+              <tbody id="laplace-tbody">
+                ${firstRows.map(buildLaplaceRowHTML).join("")}
               </tbody>
             </table>
           </div>
         </div>
       `;
+      if (rows.length > 12) {
+        requestAnimationFrame(() => {
+          if (myToken !== theoryRenderToken) return;
+          const tbody = document.getElementById("laplace-tbody");
+          if (tbody) tbody.insertAdjacentHTML("beforeend", rows.slice(12).map(buildLaplaceRowHTML).join(""));
+        });
+      }
     }
 
     // =========================================================================
@@ -6462,6 +6557,7 @@
       syncStaticChrome();
       updateBadges();
       navigate("home");
+      scheduleIdleWarmup();
     });
   </script>
 </body>
